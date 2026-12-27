@@ -1,4 +1,3 @@
-```kotlin
 package com.max.wtmfd
 
 import android.app.Activity
@@ -1248,4 +1247,3 @@ class MfdView(private val act: MainActivity) : View(act) {
         return true
     }
 }
-```
