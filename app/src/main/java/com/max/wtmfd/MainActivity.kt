@@ -1,3 +1,4 @@
+```kotlin
 package com.max.wtmfd
 
 import android.app.Activity
@@ -41,6 +42,7 @@ data class Telemetry(
     var pitch: Float = 0f,
     var roll: Float = 0f,
     var thr: Float = 0f,
+    var rpm: Float = -1f,
     var gear: Float = 0f,
     var flaps: Float = 0f,
     var airbrake: Float = 0f,
@@ -110,9 +112,14 @@ class MainActivity : Activity(), SensorEventListener {
     // Acelerómetro (doble toque al borde o golpecito firme para silenciar alarmas)
     private var sensorManager: SensorManager? = null
     private var accelSensor: Sensor? = null
-    private var lastAccelMag = 9.81f
+    private var lastAx = 0f
+    private var lastAy = 0f
+    private var lastAz = 9.81f
+    private var accelInitialized = false
     private var lastTapMs = 0L
     private var lastSilenceMs = 0L
+    @Volatile var statusFlashText = ""
+    @Volatile var statusFlashUntilMs = 0L
 
     // Audio & vibración
     private var soundPool: SoundPool? = null
@@ -163,28 +170,41 @@ class MainActivity : Activity(), SensorEventListener {
         val x = event.values[0]
         val y = event.values[1]
         val z = event.values[2]
-        val mag = sqrt(x * x + y * y + z * z)
-        val delta = abs(mag - lastAccelMag)
-        lastAccelMag = mag
+        if (!accelInitialized) {
+            lastAx = x; lastAy = y; lastAz = z
+            accelInitialized = true
+            return
+        }
+        val dx = abs(x - lastAx)
+        val dy = abs(y - lastAy)
+        val dz = abs(z - lastAz)
+        lastAx = x; lastAy = y; lastAz = z
+        val delta = max(dx, max(dy, dz))
 
         val now = System.currentTimeMillis()
-        if (now - lastSilenceMs < 1500L) return
+        if (now - lastSilenceMs < 1400L) return
 
-        // Solo reacciona cuando hay una alarma activa visible
-        if (state.alarmText.isEmpty()) return
-
-        if (delta > 7.5f) {
-            // Golpe firme único en el borde/soporte
-            lastSilenceMs = now
-            silenceAlarms()
-        } else if (delta > 3.2f) {
-            // Doble toque suave en menos de 650 ms (filtra tecleo normal)
-            if (now - lastTapMs in 110L..650L) {
+        val triggered = if (delta > 3.6f) {
+            true
+        } else if (delta > 1.35f) {
+            if (now - lastTapMs in 90L..750L) {
                 lastTapMs = 0L
-                lastSilenceMs = now
-                silenceAlarms()
+                true
             } else {
                 lastTapMs = now
+                false
+            }
+        } else false
+
+        if (triggered) {
+            lastSilenceMs = now
+            if (state.alarmText.isNotEmpty()) {
+                silenceAlarms()
+            } else {
+                // Retroalimentación rápida para confirmar que el sensor sí respondió
+                vibrateTap(18)
+                statusFlashText = "TOQUE OK"
+                statusFlashUntilMs = now + 1100L
             }
         }
     }
@@ -293,6 +313,8 @@ class MainActivity : Activity(), SensorEventListener {
         state.alarmText = ""
         state.alarmCrit = false
         state.alarmWarn = false
+        statusFlashText = "SILENCIADO"
+        statusFlashUntilMs = System.currentTimeMillis() + 1400L
     }
 
     fun sendKey(action: String) {
@@ -369,6 +391,7 @@ class MainActivity : Activity(), SensorEventListener {
                         state.pitch = sin(demoTick * 0.7f) * 16f
                         state.roll = sin(demoTick * 0.45f) * 32f
                         state.thr = (sin(demoTick * 0.35f) * 0.5f + 0.5f) * 108f
+                        state.rpm = (sin(demoTick * 0.35f) * 0.5f + 0.5f) * 100f
                         state.gear = 0f
                         state.flaps = 25f
                         state.airbrake = if (phase == 1) 100f else 0f
@@ -404,6 +427,7 @@ class MainActivity : Activity(), SensorEventListener {
                             state.pitch = pickDouble(ind, "aviahorizon_pitch", 0.0).toFloat()
                             state.roll = pickDouble(ind, "aviahorizon_roll", 0.0).toFloat()
                             state.thr = pickDouble(st, "throttle 1, %", pickDouble(st, "throttle, %", 0.0)).toFloat()
+                            state.rpm = pickDouble(st, "RPM 1", pickDouble(st, "RPM 2", pickDouble(st, "RPM", -1.0))).toFloat()
                             state.gear = pickDouble(st, "gear, %", 0.0).toFloat()
                             state.flaps = pickDouble(st, "flaps, %", 0.0).toFloat()
                             state.airbrake = pickDouble(st, "airbrake, %", 0.0).toFloat()
@@ -540,7 +564,7 @@ class MainActivity : Activity(), SensorEventListener {
             val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
             val night = h >= 20 || h < 6
             val nextState: String
-            val thrBucket = (state.thr / 4f).roundToInt() * 4
+            val thrBucket = (state.thr / 8f).roundToInt() * 8
             when {
                 !isMuted && state.fire -> nextState = "fire"           // Amarillo parpadeo rápido
                 !isMuted && (crit || warn) -> nextState = "alarm"      // Verde parpadeo
@@ -746,7 +770,8 @@ class MfdView(private val act: MainActivity) : View(act) {
         textPaint.textSize = topH * 0.34f
         textPaint.color = if (st.valid) green else amber
         val status = if (st.demo) "DEMO" else if (st.valid) "LIVE" else "STANDBY"
-        c.drawText("● $status  ${st.vehicle}", pad * 1.6f, topH * 0.62f, textPaint)
+        val flash = if (System.currentTimeMillis() < act.statusFlashUntilMs) "  [${act.statusFlashText}]" else ""
+        c.drawText("● $status  ${st.vehicle}$flash", pad * 1.6f, topH * 0.62f, textPaint)
 
         val tbW = w * 0.105f
         val tbGap = 10f
@@ -877,9 +902,15 @@ class MfdView(private val act: MainActivity) : View(act) {
         textPaint.color = if (st.overspeed) red else amber
         c.drawText("M ${String.format("%.2f", st.mach)}", r.left + 16f, r.top + 158f, textPaint)
 
-        textPaint.textSize = 18f
+        if (st.rpm >= 0f) {
+            textPaint.textSize = 20f
+            textPaint.color = if (st.rpm >= 95f) amber else green
+            val rpmTxt = if (st.rpm <= 125f) "RPM ${st.rpm.roundToInt()}%" else "RPM ${st.rpm.roundToInt()}"
+            c.drawText(rpmTxt, r.left + 16f, r.top + 226f, textPaint)
+        }
+        textPaint.textSize = 17f
         textPaint.color = if (act.vneMode == 0) greenDim else amber
-        c.drawText("VNE: ${act.vneLabel()}", r.left + 16f, r.top + 226f, textPaint)
+        c.drawText("VNE: ${act.vneLabel()}", r.left + 16f, r.top + 252f, textPaint)
 
         val isPde = st.thr > 101f
         textPaint.color = if (isPde) red else green
@@ -1217,3 +1248,4 @@ class MfdView(private val act: MainActivity) : View(act) {
         return true
     }
 }
+```
